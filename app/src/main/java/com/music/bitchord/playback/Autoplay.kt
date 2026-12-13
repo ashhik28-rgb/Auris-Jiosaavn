@@ -5,6 +5,7 @@ import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.model.durationMillis
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.spotify.SpotifyWebApi
@@ -119,25 +120,28 @@ suspend fun loadAutoplayTracks(
     seedSong: Song,
     limit: Int = MAX_QUEUED_AUTOPLAY,
 ): Result<List<Song>> {
-    // JioSaavn is an optional, explicitly enabled source. When it is active,
-    // build the radio from its own catalogue so the returned rows carry real
-    // JioSaavn source keys and can be streamed without resolving through YT Music.
+    // When JioSaavn is enabled it remains the playback source, but discovery
+    // should use the recommendation engine that actually understands the seed.
+    // YouTube Music radio is tried first; Spotify catalogue search supplements
+    // it, and JioSaavn search is the last-resort fallback.
     val jioSaavn = SourceRegistry.active().firstOrNull { it.kind == SourceKind.JIOSAAVN }
     if (jioSaavn != null) {
-        val seedQuery = seedSong.artist.trim().ifBlank { seedSong.title.trim() }
+        val seedQuery = "${seedSong.title} ${seedSong.artist}".trim()
         if (seedQuery.isBlank()) return Result.success(emptyList())
         return runCatching {
-            hybridSpotifyJioSaavnRadio(
+            hybridRecommendationRadio(
                 existing = existing,
                 seedSong = seedSong,
                 jioSaavn = jioSaavn,
                 limit = limit,
             )
         }.map { related ->
-            // If Spotify's anonymous catalogue is temporarily unavailable, keep
-            // AutoPlay useful with the existing JioSaavn artist-search fallback.
             val fallback = if (related.isEmpty()) {
-                jioSaavn.search(seedQuery, (limit * 3).coerceAtLeast(20), false, null)
+                // Prefer a title+artist query; artist-only search was returning
+                // unrelated catalogue entries and filling the queue with repeats.
+                val byTrack = jioSaavn.search(seedQuery, (limit * 2).coerceAtLeast(12), false, null)
+                if (byTrack.isNotEmpty()) byTrack
+                else jioSaavn.search(seedSong.artist.trim(), (limit * 2).coerceAtLeast(12), false, null)
             } else related
             buildAutoplayQueue(existing, seedSong, fallback, limit, preserveSeedSource = false)
         }
@@ -153,12 +157,22 @@ suspend fun loadAutoplayTracks(
 }
 
 
+/** A catalogue candidate before it is matched to a playable JioSaavn row. */
+private data class DiscoveryTrack(
+    val title: String,
+    val artist: String,
+    val durationMs: Long,
+    val priority: Double,
+    val identity: String,
+)
+
 /**
- * Spotify catalogue discovery + on-device listening taste + JioSaavn playback.
- * Spotify is queried with its anonymous catalogue identity; no Spotify account
- * or private `/me` data is required. ListeningStats never leaves the device.
+ * Recommendation-first discovery, with JioSaavn used only for playback.
+ * YouTube Music's radio is the primary source because it returns tracks related
+ * to the actual seed. Spotify's public catalogue search supplements it; local
+ * listening history is used only as a light ranking signal on-device.
  */
-private suspend fun hybridSpotifyJioSaavnRadio(
+private suspend fun hybridRecommendationRadio(
     existing: List<Song>,
     seedSong: Song,
     jioSaavn: com.music.bitchord.data.sources.MusicSource,
@@ -167,75 +181,126 @@ private suspend fun hybridSpotifyJioSaavnRadio(
     val history = runCatching { ListeningStats.summary(ReplayPeriod.ALL_TIME) }.getOrNull()
     val favouriteArtists = history?.artists.orEmpty()
         .sortedByDescending { it.ms }
-        .take(5)
+        .take(8)
         .map { it.title }
-    val seedArtist = seedSong.artist.trim()
+
+    // YT Music radio can work even when the listener is not signed in. A
+    // JioSaavn/Spotify seed is first resolved to its YouTube recording.
+    val ytCandidates = runCatching {
+        val ytSeed = youtubeSeedFor(seedSong)
+        if (ytSeed == null) emptyList() else YtMusicRepository.radio(ytSeed).getOrNull().orEmpty()
+    }.getOrDefault(emptyList())
+
+    // Spotify is a supplement, not the main recommendation engine. Search by
+    // the current track and a small number of locally favoured artists.
     val queries = buildList {
-        add(seedArtist.ifBlank { seedSong.title })
         add("${seedSong.title} ${seedSong.artist}".trim())
         favouriteArtists.take(2).forEach { add(it) }
-    }.filter(String::isNotBlank).distinct().take(4)
-
-    // Search Spotify's public catalogue, not the signed-in listener endpoints.
-    val spotifyRows = queries.mapIndexed { index, query ->
+    }.filter(String::isNotBlank).distinct().take(3)
+    val spotifyRows = queries.mapIndexed { queryIndex, query ->
         async {
-            runCatching { SpotifyWebApi.searchTracks(query, 8) }
+            runCatching { SpotifyWebApi.searchTracks(query, 6) }
                 .getOrDefault(emptyList())
-                .mapIndexed { rank, track -> Triple(track, index, rank) }
+                .mapIndexed { rank, track ->
+                    DiscoveryTrack(
+                        title = track.title,
+                        artist = track.artist,
+                        durationMs = track.durationMs.toLong(),
+                        priority = 0.72 - queryIndex * 0.08 - rank * 0.012,
+                        identity = "sp:${track.id}",
+                    )
+                }
         }
     }.awaitAll().flatten()
 
-    // Keep the best/earliest appearances and avoid asking Saavn for duplicates.
-    val spotifyCandidates = spotifyRows
-        .distinctBy { it.first.id }
-        .take((limit * 2).coerceIn(8, 20))
-    if (spotifyCandidates.isEmpty()) return@coroutineScope emptyList()
+    val ytRows = ytCandidates.mapIndexed { index, track ->
+        DiscoveryTrack(
+            title = track.title,
+            artist = track.artist,
+            durationMs = track.durationMillis(),
+            priority = 1.0 - index * 0.006,
+            identity = "yt:${track.videoId}",
+        )
+    }
 
-    val saavnGate = Semaphore(4)
-    val playable = spotifyCandidates.map { (track, queryIndex, rank) ->
+    // Keep YouTube's radio order ahead of Spotify additions. Collapse duplicate
+    // catalogue rows before issuing JioSaavn requests.
+    val discoveries = (ytRows + spotifyRows)
+        .distinctBy { discoveryKey(it.title, it.artist) }
+        .take((limit * 3).coerceIn(18, 36))
+    if (discoveries.isEmpty()) return@coroutineScope emptyList()
+
+    val saavnGate = Semaphore(3)
+    val matched = discoveries.map { discovery ->
         async {
-            val query = "${track.title} ${track.artist}".trim()
             val matches = saavnGate.withPermit {
-                runCatching { jioSaavn.search(query, 5, false, null) }
-                    .getOrDefault(emptyList())
+                runCatching {
+                    jioSaavn.search("${discovery.title} ${discovery.artist}".trim(), 8, false, null)
+                }.getOrDefault(emptyList())
             }
-            val match = matches.maxByOrNull { candidate ->
-                val title = nameSimilarity(track.title, candidate.title)
-                val artist = nameSimilarity(track.artist, candidate.artist)
-                title * 0.65 + artist * 0.35
-            }
-            match?.let { candidate ->
-                val seedAffinity = nameSimilarity(seedArtist, candidate.artist)
-                val tasteAffinity = favouriteArtists.maxOfOrNull {
-                    nameSimilarity(it, candidate.artist)
-                } ?: 0.0
-                // 40% seed similarity, 40% local taste, 20% discovery.
-                // Discovery is deterministic catalogue variety, not a claim
-                // that Spotify exposes its proprietary recommendation score.
-                val discovery = (1.0 - (queryIndex * 0.12 + rank * 0.025)).coerceIn(0.0, 1.0)
-                val score = seedAffinity * 0.40 + tasteAffinity * 0.40 + discovery * 0.20
-                candidate to score
+            val best = matches.mapNotNull { candidate ->
+                val score = saavnMatchScore(discovery, candidate)
+                // Reject weak title/artist matches instead of selecting the
+                // first vaguely related result returned by the search API.
+                if (score < 0.58) null else candidate to score
+            }.maxByOrNull { it.second }
+            best?.let { (song, matchScore) ->
+                val taste = favouriteArtists.maxOfOrNull { nameSimilarity(it, song.artist) } ?: 0.0
+                song to (matchScore * 0.78 + discovery.priority * 0.17 + taste * 0.05)
             }
         }
     }.awaitAll().filterNotNull()
 
-    val alreadyQueued = existing.map { it.videoId }.toSet()
-    playable.distinctBy { it.first.videoId }
-        .filterNot { it.first.videoId in alreadyQueued }
-        .sortedByDescending { it.second }
-        .take(limit)
-        .map { it.first }
+    // QueueBuilder compares recording identity across different provider IDs,
+    // so clean/explicit edits and alternate upload IDs do not appear twice.
+    val sorted = matched.sortedByDescending { it.second }.map { it.first }
+    QueueBuilder.extend(existing, sorted, limit)
 }
 
-/** Conservative token overlap; deliberately avoids external ML or Spotify audio analysis. */
+private fun discoveryKey(title: String, artist: String): String =
+    "${normaliseMusicText(title)}|${normaliseMusicText(artist)}"
+
+private fun normaliseMusicText(value: String): String = value.lowercase()
+    .replace(Regex("\\([^)]*\\)"), " ")
+    .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+    .replace(Regex("\\s+"), " ")
+    .trim()
+
+/** Conservative JioSaavn matcher: title is mandatory, artist strongly preferred. */
+private fun saavnMatchScore(target: DiscoveryTrack, candidate: Song): Double {
+    val title = nameSimilarity(target.title, candidate.title)
+    val artist = nameSimilarity(target.artist, candidate.artist)
+    val wantedDuration = target.durationMs
+    val gotDuration = candidate.durationMillis()
+    val duration = if (wantedDuration <= 0L || gotDuration <= 0L) 0.5 else {
+        val delta = kotlin.math.abs(wantedDuration - gotDuration)
+        when {
+            delta <= 8_000L -> 1.0
+            delta <= 20_000L -> 0.75
+            delta <= 40_000L -> 0.45
+            else -> 0.0
+        }
+    }
+    val titleNorm = normaliseMusicText(target.title)
+    val candidateNorm = normaliseMusicText(candidate.title)
+    val shorterTitle = minOf(titleNorm.length, candidateNorm.length)
+    val longerTitle = maxOf(titleNorm.length, candidateNorm.length)
+    val titleStrong = shorterTitle >= 4 && longerTitle > 0 &&
+        (titleNorm == candidateNorm ||
+            (titleNorm.contains(candidateNorm) || candidateNorm.contains(titleNorm)) &&
+            shorterTitle.toDouble() / longerTitle >= 0.72)
+    val credible = (title >= 0.35 && artist >= 0.30) ||
+        (titleStrong && artist >= 0.20) ||
+        (artist >= 0.75 && duration >= 0.80 && title >= 0.15)
+    if (!credible) return -1.0
+    val score = title * 0.62 + artist * 0.28 + duration * 0.10
+    return if (titleStrong && artist >= 0.20) maxOf(score, 0.72) else score
+}
+
+/** Token overlap used for ranking; no external service or ML model is involved. */
 private fun nameSimilarity(left: String, right: String): Double {
-    fun tokens(value: String) = value.lowercase()
-        .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
-        .split(Regex("\\s+"))
-        .filter { it.length > 1 }
-        .toSet()
-    val a = tokens(left)
-    val b = tokens(right)
+    val a = normaliseMusicText(left).split(" ").filter { it.length > 1 }.toSet()
+    val b = normaliseMusicText(right).split(" ").filter { it.length > 1 }.toSet()
     if (a.isEmpty() || b.isEmpty()) return 0.0
     return a.intersect(b).size.toDouble() / a.union(b).size.toDouble()
 }

@@ -1,29 +1,11 @@
-# Hybrid Spotify discovery + JioSaavn playback
+# Hybrid AutoPlay: YouTube Music + Spotify discovery, JioSaavn playback
 
-This build changes Android AutoPlay when an enabled JioSaavn source is present.
+When JioSaavn is enabled, AutoPlay uses this order:
 
-- Spotify's anonymous catalogue search supplies discovery candidates. No Spotify
-  account sign-in is needed, and no private `/me` endpoints are called.
-- Auris `ListeningStats` supplies on-device listening taste. That history stays
-  on the device and is not uploaded by this feature.
-- Candidate tracks are searched and matched in JioSaavn; only JioSaavn-backed
-  song rows are put into the AutoPlay queue, preserving playable source IDs.
-- Ranking uses a deterministic 40% current-artist affinity, 40% local listening
-  taste and 20% Spotify search-order discovery heuristic. It is not Spotify's
-  proprietary recommendation algorithm or audio-similarity model.
-- If Spotify catalogue search returns no usable candidates, AutoPlay falls back
-  to the existing JioSaavn artist search.
+1. YouTube Music radio seeded from the currently playing recording. Source-backed rows are resolved to a YouTube Music recording first.
+2. Spotify public catalogue search supplements the radio when available. Spotify sign-in is not required for catalogue search.
+3. JioSaavn title-and-artist search is used as a last-resort fallback if both recommendation sources return no playable matches.
 
-The Spotify public catalogue can change or rate-limit anonymous access. In that
-case the fallback is intended to keep playback working, although suggestions
-will be less varied. The local build environment used for this patch could not
-reach services.gradle.org, so a successful Android compile has not yet been
-verified here; run the existing GitHub Actions build before installing.
+All queued tracks are matched to JioSaavn before playback. Matching checks title, artist and duration and rejects weak matches. The existing QueueBuilder removes duplicate recordings across provider IDs and respects blocked songs and per-artist limits. Local listening statistics are read on-device and used only as a small ranking signal; no private Spotify listener data is accessed.
 
-## Applying to an existing GitHub repository
-
-Copy the contents of this source folder over the existing repository, allowing
-source files to be replaced. This package intentionally omits `.github/` so the
-working Actions workflow already fixed in the repository is not overwritten.
-Commit and push, then run the same successful workflow you used for the prior
-JioSaavn AutoPlay APK.
+YouTube Music recommendations depend on Innertube availability and may be unavailable on some networks or in some regions. In that case Spotify catalogue search and then JioSaavn search remain as fallbacks.
