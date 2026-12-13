@@ -206,6 +206,53 @@ object JioSaavnService {
         emptyList()
     }
 
+
+    /**
+     * Fetch JioSaavn's own song-seeded recommendation list. The native web
+     * page exposes this operation as reco.getreco with the seed in `pid`.
+     * The response has changed shape across API contexts, so accept the
+     * common list envelopes without treating an unknown object as a song.
+     */
+    suspend fun getRecommendations(saavnSongId: String, limit: Int = 20): List<RawSongItem> = runCatching {
+        if (saavnSongId.isBlank()) return@runCatching emptyList()
+        val response = client.get("") {
+            parameter("__call", "reco.getreco")
+            parameter("_format", "json")
+            parameter("_marker", "0")
+            parameter("api_version", "4")
+            parameter("ctx", "android")
+            parameter("pid", saavnSongId)
+            parameter("n", limit.coerceIn(1, 50))
+        }
+        if (response.status != HttpStatusCode.OK) {
+            TrackLog.w(TAG, "Saavn recommendations failed: HTTP ${'$'}{response.status.value}")
+            return@runCatching emptyList()
+        }
+        val root = json.parseToJsonElement(response.bodyAsText())
+        fun collect(element: kotlinx.serialization.json.JsonElement): List<RawSongItem> = when (element) {
+            is JsonArray -> element.mapNotNull { item ->
+                runCatching { json.decodeFromJsonElement(RawSongItem.serializer(), item) }.getOrNull()
+                    ?.takeIf { it.id.isNotBlank() && it.title.isNotBlank() }
+            }
+            is JsonObject -> {
+                if (element["id"] != null && element["title"] != null) {
+                    listOfNotNull(runCatching { json.decodeFromJsonElement(RawSongItem.serializer(), element) }.getOrNull())
+                } else {
+                val preferred = listOf("songs", "results", "data", "reco", "items")
+                preferred.firstNotNullOfOrNull { key -> element[key]?.let(::collect) }
+                    ?: element.values.firstNotNullOfOrNull { value ->
+                        if (value is JsonArray || value is JsonObject) collect(value).takeIf { it.isNotEmpty() } else null
+                    }.orEmpty()
+                }
+            }
+            else -> emptyList()
+        }
+        collect(root).distinctBy { it.id }.take(limit.coerceIn(1, 50))
+    }.getOrElse {
+        TrackLog.w(TAG, "Saavn recommendations error: ${'$'}{it.message}")
+        emptyList()
+    }
+
     suspend fun getStreamUrl(saavnSongId: String): SaavnStream? {
         val result = runCatching {
             val response = client.get("") {

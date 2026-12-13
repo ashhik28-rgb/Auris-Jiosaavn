@@ -141,3 +141,6 @@ Auris is an independent, community-driven fork. It is **not** associated with Go
 - **No media hosting.** Auris does not host, upload or store copyrighted music. It is an interface to local storage and to user-authenticated or public APIs.
 - **Fair use and API usage.** The software is provided for personal research, educational and fair-use purposes. You are responsible for complying with your local copyright law and the terms of any service you connect.
 - **No warranty.** Provided as is, without warranty of any kind. Use it at your own discretion.
+
+
+This customized build uses JioSaavn native song recommendations (`reco.getreco`) for AutoPlay when JioSaavn is the active source. This is an unofficial upstream operation and may change.

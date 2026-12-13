@@ -32,37 +32,36 @@ class JioSaavnSource(
                 it.moreInfo.artistMap.primaryArtists.joinToString(", ") { a -> a.name }
             }' ${it.moreInfo.duration}s id=${it.id} album='${it.moreInfo.album}' " +
                 "explicit=${it.explicitContent}" }.takeIf { results.isNotEmpty() }.orEmpty())
-        return results.take(limit).map { raw ->
-            val primaryArtists = raw.moreInfo.artistMap.primaryArtists.joinToString(", ") { it.name }
-            val artistName = primaryArtists.ifBlank { "Unknown Artist" }
-            
-            // Generate higher quality thumbnail link (e.g. 500x500)
-            val thumbnail = raw.image
-                .replace(Regex("150x150|50x50"), "500x500")
-                .replace(Regex("^http://"), "https://")
+        return results.take(limit).map(::toSong)
+    }
 
-            Song(
-                videoId = SourceRegistry.trackKey(config.id, raw.id),
-                title = raw.title,
-                artist = artistName,
-                // Keep the release identity JioSaavn already gave us. Its
-                // catalogue contains different recordings under the same
-                // title and artist (notably the two "Brown Rang" rows), so
-                // dropping this left duration to choose between them.
-                albumName = raw.moreInfo.album.ifBlank { null },
-                thumbnailUrl = thumbnail,
-                // JioSaavn provides duration in seconds, but Song expects durationText ("M:SS")
-                // Alternatively, Song.durationMillis() will parse durationText. Let's just 
-                // format it since BitChord uses string duration.
-                durationText = raw.moreInfo.duration.toIntOrNull()?.let { seconds ->
-                    val m = seconds / 60
-                    val s = seconds % 60
-                    String.format("%d:%02d", m, s)
-                },
-                sourceQuality = "HIGH",
-                isExplicit = raw.isExplicit,
-            )
-        }
+    /** Recommendations from JioSaavn itself, seeded by this source's song ID. */
+    suspend fun recommendations(seed: Song, limit: Int = 20): List<Song> {
+        val parsed = SourceRegistry.parseTrackKey(seed.videoId) ?: return emptyList()
+        if (parsed.first != config.id) return emptyList()
+        val rows = prioritizeExplicit(JioSaavnService.getRecommendations(parsed.second, limit))
+        TrackLog.d(TAG, "JioSaavn native recommendations seed=${parsed.second}: ${rows.size} rows")
+        return rows.map(::toSong).filterNot { it.videoId == seed.videoId }
+    }
+
+    private fun toSong(raw: com.music.bitchord.data.jiosaavn.RawSongItem): Song {
+        val primaryArtists = raw.moreInfo.artistMap.primaryArtists.joinToString(", ") { it.name }
+        val artistName = primaryArtists.ifBlank { "Unknown Artist" }
+        val thumbnail = raw.image
+            .replace(Regex("150x150|50x50"), "500x500")
+            .replace(Regex("^http://"), "https://")
+        return Song(
+            videoId = SourceRegistry.trackKey(config.id, raw.id),
+            title = raw.title,
+            artist = artistName,
+            albumName = raw.moreInfo.album.ifBlank { null },
+            thumbnailUrl = thumbnail,
+            durationText = raw.moreInfo.duration.toIntOrNull()?.let { seconds ->
+                String.format("%d:%02d", seconds / 60, seconds % 60)
+            },
+            sourceQuality = "HIGH",
+            isExplicit = raw.isExplicit,
+        )
     }
 
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
